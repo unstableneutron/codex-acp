@@ -20,6 +20,7 @@ use codex_core::{
     },
 };
 use codex_protocol::ConversationId;
+use codex_protocol::config_types::ReasoningEffort;
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot, oneshot::Sender};
 use tokio::task;
@@ -27,6 +28,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::fs::FsBridge;
+use crate::models;
 
 mod commands;
 
@@ -44,6 +46,9 @@ struct SessionState {
     current_approval: AskForApproval,
     current_sandbox: SandboxPolicy,
     current_mode: acp::SessionModeId,
+    current_model: String,
+    current_reasoning_effort: Option<ReasoningEffort>,
+    current_model_id: String,
     token_usage: Option<TokenUsage>,
     reasoning_sections: Vec<String>,
     current_reasoning_chunk: String,
@@ -128,6 +133,67 @@ impl CodexAgent {
         }
     }
 
+    fn session_model_state(
+        model: &str,
+        effort: Option<ReasoningEffort>,
+        current_id: &str,
+    ) -> Option<acp::SessionModelState> {
+        let mut available_models = Vec::new();
+        let mut current_model_id = None;
+
+        for preset in models::builtin_model_presets().iter() {
+            let info = acp::ModelInfo {
+                model_id: acp::ModelId(Arc::from(preset.id.clone())),
+                name: preset.name.clone(),
+                description: preset.description.clone(),
+                meta: Some(json!({
+                    "model": &preset.model,
+                    "reasoning_effort": models::effort_slug(preset.effort),
+                })),
+            };
+            if info.model_id.0.as_ref() == current_id
+                || ((preset.model == model && preset.effort == effort)
+                    && current_model_id.is_none())
+            {
+                current_model_id = Some(info.model_id.clone());
+            }
+            available_models.push(info);
+        }
+
+        if current_model_id.is_none() {
+            if !available_models.is_empty() {
+                warn!(
+                    model,
+                    effort = ?effort,
+                    current_id,
+                    "Configured model does not match any preset; advertising custom entry",
+                );
+            }
+
+            let info = acp::ModelInfo {
+                model_id: acp::ModelId(Arc::from(models::encode_model_identifier(model, effort))),
+                name: models::friendly_model_name(model, effort),
+                description: Some("Current Codex configuration".to_string()),
+                meta: Some(json!({
+                    "model": model,
+                    "reasoning_effort": models::effort_slug(effort),
+                })),
+            };
+            current_model_id = Some(info.model_id.clone());
+            available_models.push(info);
+        }
+
+        if available_models.is_empty() {
+            return None;
+        }
+
+        Some(acp::SessionModelState {
+            current_model_id: current_model_id
+                .unwrap_or_else(|| available_models[0].model_id.clone()),
+            available_models,
+            meta: None,
+        })
+    }
     fn prepare_fs_mcp_server_config(
         &self,
         session_id: &str,
@@ -552,6 +618,12 @@ impl Agent for CodexAgent {
             .map(|m| m.current_mode_id.clone())
             .unwrap_or(acp::SessionModeId("auto".into()));
 
+        let current_model = self.config.model.clone();
+        let current_reasoning_effort = self.config.model_reasoning_effort;
+        let current_model_id =
+            models::encode_model_identifier(&current_model, current_reasoning_effort);
+        let models =
+            Self::session_model_state(&current_model, current_reasoning_effort, &current_model_id);
         let session_config = self.build_session_config(&fs_session_id)?;
 
         let new_conv = self
@@ -582,6 +654,9 @@ impl Agent for CodexAgent {
                 current_approval: self.config.approval_policy,
                 current_sandbox: self.config.sandbox_policy.clone(),
                 current_mode: current_mode.clone(),
+                current_model: current_model.clone(),
+                current_reasoning_effort,
+                current_model_id: current_model_id.clone(),
                 token_usage: None,
                 reasoning_sections: Vec::new(),
                 current_reasoning_chunk: String::new(),
@@ -612,6 +687,7 @@ impl Agent for CodexAgent {
         Ok(acp::NewSessionResponse {
             session_id: acp::SessionId(acp_session_id.clone().into()),
             modes,
+            models,
             meta: None,
         })
     }
@@ -621,8 +697,19 @@ impl Agent for CodexAgent {
         args: acp::LoadSessionRequest,
     ) -> Result<acp::LoadSessionResponse, Error> {
         info!(?args, "Received load session request");
+        let models = {
+            let sessions = self.sessions.borrow();
+            sessions.get(args.session_id.0.as_ref()).and_then(|state| {
+                Self::session_model_state(
+                    &state.current_model,
+                    state.current_reasoning_effort,
+                    &state.current_model_id,
+                )
+            })
+        };
         Ok(acp::LoadSessionResponse {
             modes: None,
+            models,
             meta: None,
         })
     }
@@ -659,6 +746,40 @@ impl Agent for CodexAgent {
         Ok(acp::SetSessionModeResponse::default())
     }
 
+    async fn set_session_model(
+        &self,
+        args: acp::SetSessionModelRequest,
+    ) -> Result<acp::SetSessionModelResponse, Error> {
+        info!(?args, "Received set session model request");
+        let requested_id = args.model_id.0.as_ref();
+        let (model, effort) =
+            models::parse_model_identifier(requested_id).ok_or_else(Error::invalid_params)?;
+        let canonical_id = models::encode_model_identifier(&model, effort);
+
+        let conversation = self.get_conversation(&args.session_id).await?;
+        conversation
+            .submit(Op::OverrideTurnContext {
+                cwd: None,
+                approval_policy: None,
+                sandbox_policy: None,
+                model: Some(model.clone()),
+                // Outer Some means "update effort"; inner effort conveys the value or auto (None).
+                effort: Some(effort),
+                summary: None,
+            })
+            .await
+            .map_err(|e| Error::from(anyhow::anyhow!(e)))?;
+
+        let canonical_id_for_state = canonical_id.clone();
+        let model_for_state = model.clone();
+        self.with_session_state_mut(&args.session_id, |state| {
+            state.current_model = model_for_state.clone();
+            state.current_reasoning_effort = effort;
+            state.current_model_id = canonical_id_for_state.clone();
+        });
+
+        Ok(acp::SetSessionModelResponse::default())
+    }
     async fn prompt(&self, args: acp::PromptRequest) -> Result<acp::PromptResponse, Error> {
         info!(?args, "Received prompt request");
         let conversation = self.get_conversation(&args.session_id).await?;

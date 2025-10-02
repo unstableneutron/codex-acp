@@ -1,5 +1,6 @@
 mod agent;
 mod fs;
+mod models;
 
 use agent_client_protocol::{AgentSideConnection, Client, Error};
 use anyhow::Result;
