@@ -9,6 +9,7 @@ CMD=(cargo run --quiet)
 printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"v1","clientName":"cli","capabilities":{}}}' \
   '{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"'"$PWD"'","mcpServers":[]}}' \
-  '{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"1","prompt":[{"type":"text","text":"/status"}]}}' \
+  '{"jsonrpc":"2.0","id":3,"method":"session/set_model","params":{"sessionId":"1","modelId":"gpt-5-codex:low"}}' \
+  '{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"1","prompt":[{"type":"text","text":"/status"}]}}' \
 | RUST_LOG="$RUST_LOG" "${CMD[@]}"
 

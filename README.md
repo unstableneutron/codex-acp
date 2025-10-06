@@ -93,6 +93,32 @@ When a session starts, `codex-acp` spins up an in-process TCP bridge and registe
 
 `codex-acp` also injects a default instruction reminding the model to use these tools rather than shelling out with `cat`/`tee`. If your client exposes filesystem capabilities, file access stays within ACP.
 
+## Models (UNSTABLE)
+
+This agent implements ACP UNSTABLE model selection via the typed `session/set_model` method and advertises session model state to clients.
+
+- Method: `session/set_model`
+  - Params: `{ "sessionId": string, "modelId": string, "_meta"?: object }`
+  - Response: `{}`
+  - Behavior: Applies a per-turn override using `Op::OverrideTurnContext { model, effort }` and updates the session’s current model (visible in `/status`).
+
+- Session model state
+  - `session/new` and `session/load` include `models: { availableModels, currentModelId }`.
+  - Each entry uses canonical IDs of the form `model:effort` (e.g., `gpt-5:high`, `gpt-5-codex:low`, `gpt-5:auto`).
+
+Input acceptance and normalization
+
+- Canonical: `model:effort` is preferred and preserved.
+- Legacy hyphenated: forms like `gpt-5-codex-low` are accepted and normalized to `gpt-5-codex:low`.
+- Raw slug: a bare model like `gpt-5` or `gpt-5-codex` is treated as `:auto` effort.
+
+Built-in presets
+
+- GPT-5: `minimal`, `low`, `medium`, `high`.
+- GPT-5 Codex: `low`, `medium`, `high`.
+
+The agent also advertises a dynamic entry reflecting your configured model if it doesn’t match a preset.
+
 ## Features
 
 - ACP Agent implementation

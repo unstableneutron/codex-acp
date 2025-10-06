@@ -60,6 +60,12 @@ impl CodexAgent {
                         current_approval: self.config.approval_policy,
                         current_sandbox: self.config.sandbox_policy.clone(),
                         current_mode,
+                        current_model: self.config.model.clone(),
+                        current_reasoning_effort: self.config.model_reasoning_effort,
+                        current_model_id: crate::models::encode_model_identifier(
+                            &self.config.model,
+                            self.config.model_reasoning_effort,
+                        ),
                         token_usage: None,
                         reasoning_sections: Vec::new(),
                         current_reasoning_chunk: String::new(),
@@ -102,6 +108,13 @@ impl CodexAgent {
                     .await
                     .map_err(Error::into_internal_error)?;
 
+                let rest_model_string = rest.to_string();
+                let new_model_id = crate::models::encode_model_identifier(&rest_model_string, None);
+                self.with_session_state_mut(session_id, |state| {
+                    state.current_model = rest_model_string.clone();
+                    state.current_reasoning_effort = None;
+                    state.current_model_id = new_model_id.clone();
+                });
                 // Provide immediate feedback to the user.
                 self.send_message_chunk(
                     session_id,
@@ -265,17 +278,21 @@ Commit & Pull Request Guidelines
     async fn render_status(&self, session_id: &acp::SessionId) -> String {
         let sid_str = session_id.0.as_ref();
         // Session snapshot
-        let (approval_mode, sandbox_mode, token_usage) = {
+        let (approval_mode, sandbox_mode, token_usage, model_override, effort_override) = {
             if let Some(state) = self.sessions.borrow().get(sid_str) {
                 (
                     state.current_approval,
                     state.current_sandbox.clone(),
                     state.token_usage.clone(),
+                    Some(state.current_model.clone()),
+                    state.current_reasoning_effort,
                 )
             } else {
                 (
                     AskForApproval::OnRequest,
                     SandboxPolicy::new_workspace_write_policy(),
+                    None,
+                    None,
                     None,
                 )
             }
@@ -324,11 +341,12 @@ Commit & Pull Request Guidelines
             };
 
         // Model
-        let model = &self.config.model;
+        let model = model_override.unwrap_or_else(|| self.config.model.clone());
         let provider = self.title_case(&self.config.model_provider_id);
-        let effort = self.title_case(
-            format!("{}", self.config.model_reasoning_effort.unwrap_or_default()).as_str(),
-        );
+        let effort = match effort_override.or(self.config.model_reasoning_effort) {
+            Some(value) => self.title_case(format!("{}", value).as_str()),
+            None => "Auto".to_string(),
+        };
         let summary = self.title_case(format!("{}", self.config.model_reasoning_summary).as_str());
 
         // Tokens
